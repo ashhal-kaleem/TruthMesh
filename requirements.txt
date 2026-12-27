@@ -1,50 +1,29 @@
-# Core dependencies
-numpy
-pandas
-scikit-learn
-tqdm
-matplotlib
-seaborn
+# Production dependencies only — this is what Render installs.
+# Test/experiment tooling lives in requirements-dev.txt.
 
-# Web scraping and search tools
-requests
-beautifulsoup4
-python-whois
-# selenium removed: replaced with requests+BeautifulSoup for Render compatibility
-
-# LLM API clients
-
-google-genai
-ollama
-
-# LLM frameworks
-langchain
-langgraph
-langchain-google-genai
-langchain-groq
-langchain-community
-
-# Utilities and configuration
-python-dotenv
-pydantic
-jsonlines
-tenacity
-pyyaml
-
-# Academic search and citation tools
-scholarly
-biopython
-
-# Additional utilities
-urllib3
-
-# API Backend
+# API backend
 fastapi
 uvicorn
 python-multipart
 filetype               # magic-byte image MIME validation (src/api.py)
 email-validator        # pydantic EmailStr validation (src/api.py)
 httpx                  # explicit timeouts for the Groq fallback client
+
+# LLM pipeline (2-call: plan + verdict; evidence retrieval is deterministic)
+langgraph
+langchain-google-genai # Gemini primary
+langchain-groq         # Groq fallback (text-only quota errors)
+langchain-community    # FakeEmbeddings for the dev/test vector backend
+google-genai           # Gemini embeddings (pgvector backend)
+
+# Evidence retrieval
+requests
+beautifulsoup4
+python-whois
+
+# Utilities and configuration
+python-dotenv
+pydantic
 
 # Database (PostgreSQL + ORM)
 sqlalchemy
@@ -56,9 +35,3 @@ psycopg[binary]        # pgvector backend (_PgVectorStore) — psycopg v3 handle
 python-jose[cryptography]
 passlib[bcrypt]
 bcrypt<5  # passlib 1.7.x incompatible with bcrypt 5.x
-
-# Vector store (production — set VECTOR_BACKEND=pgvector to activate)
-# Requires DATABASE_URL pointing to a PostgreSQL instance with pgvector
-# (e.g. Supabase) and GOOGLE_API_KEY.
-# Uses psycopg (v3) for the pooler connection; psycopg2 is retained for
-# SQLAlchemy only.

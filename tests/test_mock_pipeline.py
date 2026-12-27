@@ -11,7 +11,7 @@ The test:
   2. Verifies each node received and returned well-formed data.
   3. Confirms no supervisor / routing calls occur.
 
-Run:  python P:\\FactAgent\\tests\\test_mock_pipeline.py
+Run:  pytest tests/test_mock_pipeline.py -v
 """
 import sys
 import os
@@ -128,80 +128,82 @@ def fake_search_invoke(args):
     """Return a canned JSON evidence item so no Serper API calls are made."""
     return FAKE_EVIDENCE_ITEM
 
-# ── Run test ──────────────────────────────────────────────────────────────────
-print("Patching ChatGoogleGenerativeAI._generate and search_retrieve_news with mocks...")
-with (
-    patch.object(ChatGoogleGenerativeAI, "_generate", fake_generate),
-    patch("src.main_agent.search_retrieve_news") as mock_tool,
-):
-    mock_tool.invoke = fake_search_invoke
-    from src.main_agent import TruthMesh
-    agent = TruthMesh(dataset="feverous")
+def test_mock_pipeline_two_calls_text_and_image():
+    global _call_index, _call_count, _call_log, _current_target
+    # ── Run test ──────────────────────────────────────────────────────────────────
+    print("Patching ChatGoogleGenerativeAI._generate and search_retrieve_news with mocks...")
+    with (
+        patch.object(ChatGoogleGenerativeAI, "_generate", fake_generate),
+        patch("src.main_agent.search_retrieve_news") as mock_tool,
+    ):
+        mock_tool.invoke = fake_search_invoke
+        from src.main_agent import TruthMesh
+        agent = TruthMesh(dataset="feverous")
 
-    claim = "The Eiffel Tower is located in Paris, France, and was completed in 1889."
-    print(f"\nClaim: {claim}\n")
+        claim = "The Eiffel Tower is located in Paris, France, and was completed in 1889."
+        print(f"\nClaim: {claim}\n")
     
-    for target_label in ["SUPPORT", "REFUTE", "UNCERTAIN"]:
-        _current_target = target_label
-        _call_index = 0
-        _call_count = 0
-        _call_log = []
+        for target_label in ["SUPPORT", "REFUTE", "UNCERTAIN"]:
+            _current_target = target_label
+            _call_index = 0
+            _call_count = 0
+            _call_log = []
         
-        print(f"Running mocked 2-call pipeline for target label: {target_label} (Text only)...\n")
-        result = agent.process_claim(claim, verbose=False)
+            print(f"Running mocked 2-call pipeline for target label: {target_label} (Text only)...\n")
+            result = agent.process_claim(claim, verbose=False)
 
-        print("\n=== Result ===")
-        print(f"Expected   : {target_label}")
-        print(f"Label      : {result['label']}")
-        print(f"Explanation: {result['explanation'][:200]}")
+            print("\n=== Result ===")
+            print(f"Expected   : {target_label}")
+            print(f"Label      : {result['label']}")
+            print(f"Explanation: {result['explanation'][:200]}")
 
-        print(f"\n=== Call count: {_call_count} ===")
-        for i, name in enumerate(_call_log, 1):
-            print(f"  Call {i}: {name}")
+            print(f"\n=== Call count: {_call_count} ===")
+            for i, name in enumerate(_call_log, 1):
+                print(f"  Call {i}: {name}")
 
-        # ── Assertions ────────────────────────────────────────────────────────────────
-        errors = []
-        if _call_count != 2:
-            errors.append(f"Expected 2 Gemini calls (plan + verdict), got {_call_count}")
-        if result.get("label") != target_label:
-            errors.append(f"Expected label='{target_label}', got '{result.get('label')}'")
-        if not result.get("explanation"):
-            errors.append("Missing explanation in result")
+            # ── Assertions ────────────────────────────────────────────────────────────────
+            errors = []
+            if _call_count != 2:
+                errors.append(f"Expected 2 Gemini calls (plan + verdict), got {_call_count}")
+            if result.get("label") != target_label:
+                errors.append(f"Expected label='{target_label}', got '{result.get('label')}'")
+            if not result.get("explanation"):
+                errors.append("Missing explanation in result")
 
-        if errors:
-            print(f"\n[FAIL] for label {target_label} (Text only)")
-            for e in errors:
-                print(f"  ✗ {e}")
-            sys.exit(1)
-        else:
-            print(f"\n[PASS] Exactly 2 Gemini calls, correct label, explanation present for {target_label} (Text only).")
-            print("-" * 40)
+            if errors:
+                print(f"\n[FAIL] for label {target_label} (Text only)")
+                for e in errors:
+                    print(f"  ✗ {e}")
+                assert not errors, "; ".join(errors)
+            else:
+                print(f"\n[PASS] Exactly 2 Gemini calls, correct label, explanation present for {target_label} (Text only).")
+                print("-" * 40)
 
-        # ── Test with Image ───────────────────────────────────────────────────────────
-        _call_index = 0
-        _call_count = 0
-        _call_log = []
-        image_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "fact-check.png")
+            # ── Test with Image ───────────────────────────────────────────────────────────
+            _call_index = 0
+            _call_count = 0
+            _call_log = []
+            image_path = os.path.join(os.path.dirname(os.path.dirname(__file__)), "fact-check.png")
         
-        print(f"Running mocked 2-call pipeline for target label: {target_label} (With Image)...\n")
-        result_with_img = agent.process_claim(claim, image=image_path, verbose=False)
+            print(f"Running mocked 2-call pipeline for target label: {target_label} (With Image)...\n")
+            result_with_img = agent.process_claim(claim, image=image_path, verbose=False)
 
-        errors_img = []
-        if _call_count != 2:
-            errors_img.append(f"Expected 2 Gemini calls (plan + verdict), got {_call_count}")
-        if result_with_img.get("label") != target_label:
-            errors_img.append(f"Expected label='{target_label}', got '{result_with_img.get('label')}'")
-        if not result_with_img.get("explanation"):
-            errors_img.append("Missing explanation in result")
+            errors_img = []
+            if _call_count != 2:
+                errors_img.append(f"Expected 2 Gemini calls (plan + verdict), got {_call_count}")
+            if result_with_img.get("label") != target_label:
+                errors_img.append(f"Expected label='{target_label}', got '{result_with_img.get('label')}'")
+            if not result_with_img.get("explanation"):
+                errors_img.append("Missing explanation in result")
 
-        if errors_img:
-            print(f"\n[FAIL] for label {target_label} (With Image)")
-            for e in errors_img:
-                print(f"  ✗ {e}")
-            sys.exit(1)
-        else:
-            print(f"\n[PASS] Exactly 2 Gemini calls, correct label, explanation present for {target_label} (With Image).")
-            print("-" * 40)
+            if errors_img:
+                print(f"\n[FAIL] for label {target_label} (With Image)")
+                for e in errors_img:
+                    print(f"  ✗ {e}")
+                assert not errors_img, "; ".join(errors_img)
+            else:
+                print(f"\n[PASS] Exactly 2 Gemini calls, correct label, explanation present for {target_label} (With Image).")
+                print("-" * 40)
 
-print("\n=== All Mock pipeline tests PASSED ===")
+    print("\n=== All Mock pipeline tests PASSED ===")
 

@@ -170,13 +170,19 @@ TruthMesh/
 │   ├── package.json        # React 18 + Vite 6 + Tailwind v4 + react-router-dom v7
 │   └── vite.config.js
 ├── tests/
-│   ├── conftest.py         # Sets SQLite + FakeEmbeddings env before imports
-│   ├── test_api.py         # Full mocked test suite (24 tests)
-│   ├── test_fallback.py    # Fallback & quota error routing (10 tests)
-│   ├── test_mock_pipeline.py
-│   └── test_real_claim.py
+│   ├── conftest.py             # Sets SQLite + FakeEmbeddings env before imports
+│   ├── test_api.py             # Mocked API suite
+│   ├── test_api_hardening.py   # Validation / error-mapping regressions
+│   ├── test_fallback.py        # Fallback & quota error routing
+│   ├── test_mock_pipeline.py   # 2-call architecture, mocked Gemini + Serper
+│   ├── test_retrieve.py        # Live-evidence + credibility lookup
+│   ├── manual_real_claim.py    # MANUAL only — real Gemini/Serper, spends quota
+│   ├── manual_init_check.py    # MANUAL only — asserts real keys in .env
+│   └── verify_real_api.py      # MANUAL only — real calls against a running server
 ├── data/                   # Benchmark datasets (FeverousDev, HoVerDev, SciFact-Open)
-├── requirements.txt
+├── requirements.txt        # Production deps (what Render installs)
+├── requirements-dev.txt    # + pytest and experiment/eval tooling
+├── pytest.ini              # Collects only the mocked suite
 ├── render.yaml             # Render deployment config
 └── .env.example
 ```
@@ -266,8 +272,13 @@ npm run dev
 The test suite mocks all external calls (Gemini, Serper) and uses SQLite + `FakeEmbeddings`.  No API keys or live services are required.
 
 ```bash
+pip install -r requirements-dev.txt
 pytest tests/ -v
 ```
+
+The `manual_*.py` scripts and `verify_real_api.py` are **not** collected by
+pytest — they make real Gemini/Serper calls, spend quota, and must be run
+explicitly by hand.
 
 **`tests/test_api.py` covers:**
 - `GET /` health check and version

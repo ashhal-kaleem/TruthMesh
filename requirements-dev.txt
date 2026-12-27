@@ -1,0 +1,13 @@
+# Development / test / experiment dependencies.
+# Install: pip install -r requirements-dev.txt
+-r requirements.txt
+
+# Test suite (mocked — no API keys or quota needed)
+pytest
+
+# Offline evaluation + experiment baselines
+# (src/evaluate.py, src/run_experiments.py, src/experiments/, src/utils.py)
+scikit-learn
+tqdm
+ollama
+openai

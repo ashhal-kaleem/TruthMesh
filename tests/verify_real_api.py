@@ -5,9 +5,9 @@ Run this ONLY after quota reset to verify the live pipeline with real
 Gemini + Serper calls. It exercises every endpoint of a running server.
 
 Usage:
-  python verify_real_api.py                         # localhost:8000
-  python verify_real_api.py --base-url https://your-app.railway.app
-  python verify_real_api.py --base-url http://localhost:8000 --image fact-check.png
+  python tests/verify_real_api.py                  # localhost:8000
+  python tests/verify_real_api.py --base-url https://truthmesh-api.onrender.com
+  python tests/verify_real_api.py --base-url http://localhost:8000 --image fact-check.png
 
 Requirements:
   - Server must be running with a real GOOGLE_API_KEY and SERPER_API_KEY
