@@ -20,3 +20,15 @@ os.environ.setdefault("JWT_SECRET_KEY", "test_jwt_secret_key_for_testing_only_32
 
 # Ensure tests never accidentally hit real APIs
 os.environ.setdefault("ENVIRONMENT", "test")
+
+# Fake provider keys: the agent is built lazily on first /check_claim, and
+# every LLM/search call in the mocked suite is patched, so no real key (and
+# no quota) is needed to import or test the app.
+os.environ.setdefault("GOOGLE_API_KEY", "fake-google-key-for-tests")
+os.environ.setdefault("SERPER_API_KEY", "fake-serper-key-for-tests")
+
+# Production-like explicit CORS origins (render.yaml sets the real list);
+# a wildcard origin correctly answers preflight with "*" instead of echoing.
+os.environ.setdefault(
+    "CORS_ORIGINS", "https://my-vercel-app.vercel.app,http://localhost:5173"
+)

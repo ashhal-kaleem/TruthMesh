@@ -15,10 +15,14 @@ The RAG vector store is initialised once at startup via `create_vector_store()`.
 """
 
 import base64
+import logging
 import os
+import threading
 import filetype
 from contextlib import asynccontextmanager
 from typing import List, Optional
+
+log = logging.getLogger(__name__)
 
 # ── Load .env BEFORE any src.* import ────────────────────────────────────────
 # database.py and auth.py both read DATABASE_URL / JWT_SECRET_KEY at module
@@ -30,7 +34,8 @@ load_dotenv()
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, UploadFile, File, status
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, EmailStr, Field
+from pydantic import BaseModel, EmailStr, Field, field_validator
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from src.auth import (
@@ -44,11 +49,10 @@ from src.database import (
     ClaimRecord,
     EvidenceCitationRecord,
     User,
-    drop_db,
     get_db,
     init_db,
 )
-from src.main_agent import TruthMesh
+from src.main_agent import TruthMesh, _is_quota_error
 
 # ── Lifespan ──────────────────────────────────────────────────────────────────
 
@@ -61,7 +65,7 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(
     title="TruthMesh API",
-    description="Fact-checking pipeline — 3-call architecture, multimodal, RAG, auth.",
+    description="Fact-checking pipeline — 2-call architecture, multimodal, RAG, auth.",
     version="3.0.0",
     lifespan=lifespan,
 )
@@ -78,21 +82,65 @@ if not _allowed_origins:
 app.add_middleware(
     CORSMiddleware,
     allow_origins=_allowed_origins,
-    allow_credentials=True,
+    # Browsers reject credentialed responses for a wildcard origin; auth here
+    # is a Bearer header (not cookies), so credentials are only enabled for
+    # an explicit origin list.
+    allow_credentials=_allowed_origins != ["*"],
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# ── Global agent (initialised once at startup) ────────────────────────────────
-agent = TruthMesh(dataset="feverous")
+# ── Agent (built lazily on first /check_claim) ────────────────────────────────
+# Building it at import time meant a missing GOOGLE_API_KEY or an unreachable
+# pgvector database took the whole API down, including the health check.
+_agent: Optional[TruthMesh] = None
+_agent_lock = threading.Lock()
+
+
+def get_agent() -> TruthMesh:
+    """Return the shared agent, constructing it on first use.
+
+    Raises HTTP 503 (not an import-time crash) when the pipeline cannot be
+    initialised, e.g. GOOGLE_API_KEY is unset or the vector store is down.
+    """
+    global _agent
+    if _agent is None:
+        with _agent_lock:
+            if _agent is None:
+                try:
+                    _agent = TruthMesh(dataset="feverous")
+                except Exception as exc:
+                    log.exception("TruthMesh agent initialisation failed")
+                    raise HTTPException(
+                        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                        detail="Fact-checking service is not configured or unavailable.",
+                    ) from exc
+    return _agent
 
 
 # ── Request / Response schemas ────────────────────────────────────────────────
 
 class RegisterRequest(BaseModel):
     username: str = Field(min_length=3, max_length=64)
-    email: str = Field(min_length=5, max_length=255)
+    email: EmailStr
     password: str = Field(min_length=8, max_length=128)
+
+    @field_validator("username")
+    @classmethod
+    def _strip_username(cls, value: str) -> str:
+        value = value.strip()
+        if len(value) < 3:
+            raise ValueError("username must be at least 3 characters")
+        return value
+
+    @field_validator("password")
+    @classmethod
+    def _password_within_bcrypt_limit(cls, value: str) -> str:
+        # bcrypt only uses the first 72 bytes; reject longer passwords
+        # instead of silently truncating them.
+        if len(value.encode("utf-8")) > 72:
+            raise ValueError("password must be at most 72 bytes")
+        return value
 
 
 class LoginRequest(BaseModel):
@@ -227,18 +275,27 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Username '{req.username}' is already taken",
         )
-    if db.query(User).filter(User.email == req.email).first():
+    if db.query(User).filter(User.email == str(req.email).lower()).first():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="An account with this email already exists",
         )
     user = User(
         username=req.username,
-        email=req.email,
+        email=str(req.email).lower(),
         hashed_password=hash_password(req.password),
     )
     db.add(user)
-    db.commit()
+    try:
+        db.commit()
+    except IntegrityError:
+        # Lost a race with a concurrent registration of the same
+        # username/email — that is a conflict, not a 500.
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Username or email is already taken",
+        )
     db.refresh(user)
     token = create_access_token(user.id, user.username)
     return TokenResponse(access_token=token)
@@ -355,6 +412,11 @@ def health_check():
 
 # ── Fact-check endpoint ───────────────────────────────────────────────────────
 
+_MAX_CLAIM_CHARS = 5000
+_MAX_IMAGE_BYTES = 5 * 1024 * 1024
+_ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
+
+
 @app.post("/check_claim", response_model=FactCheckResponse)
 def check_claim(
     claim: str = Form(...),
@@ -368,33 +430,76 @@ def check_claim(
     Authentication is **optional** — anonymous requests are stored without
     a user_id and are not accessible via /me/history.
     """
+    claim = claim.strip()
+    if not claim:
+        raise HTTPException(
+            status_code=422,
+            detail="Claim must not be empty.",
+        )
+    if len(claim) > _MAX_CLAIM_CHARS:
+        raise HTTPException(
+            status_code=413,
+            detail=f"Claim too long. Maximum length is {_MAX_CLAIM_CHARS} characters.",
+        )
+
     # ── Handle optional image ─────────────────────────────────────────────────
     image_base64: Optional[str] = None
-    if image:
-        content = image.file.read()
-        
-        # Enforce 5MB limit
-        if len(content) > 5 * 1024 * 1024:
-            raise HTTPException(
-                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-                detail="Image file too large. Maximum size is 5 MB."
-            )
-            
-        # Validate actual MIME type
+    if image is not None and image.filename:
+        # Read in chunks and stop at the limit, so an oversized upload is
+        # never loaded into memory in full before being rejected.
+        chunks: List[bytes] = []
+        total = 0
+        while True:
+            chunk = image.file.read(1024 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > _MAX_IMAGE_BYTES:
+                raise HTTPException(
+                    status_code=413,
+                    detail="Image file too large. Maximum size is 5 MB.",
+                )
+            chunks.append(chunk)
+        content = b"".join(chunks)
+
+        # Validate actual MIME type from magic bytes, allow-listed formats only
         kind = filetype.guess(content)
-        if kind is None or not kind.mime.startswith("image/"):
+        if kind is None or kind.mime not in _ALLOWED_IMAGE_MIMES:
             raise HTTPException(
                 status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-                detail="Invalid image file."
+                detail="Invalid image file. Use JPEG, PNG, WEBP or GIF.",
             )
 
         encoded = base64.b64encode(content).decode("utf-8")
         image_base64 = f"data:{kind.mime};base64,{encoded}"
 
-    # ── Run the 3-call pipeline ───────────────────────────────────────────────
-    raw: dict = agent.process_claim(claim=claim, image=image_base64, verbose=False)
+    # ── Run the 2-call pipeline ───────────────────────────────────────────────
+    try:
+        raw: dict = get_agent().process_claim(
+            claim=claim, image=image_base64, verbose=False
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        # Provider quota/availability failures are a 503 the client can retry;
+        # anything else is logged server-side and reported generically so
+        # internal error details never leak to the caller.
+        log.exception("check_claim pipeline failed")
+        if _is_quota_error(exc):
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="The verification service is temporarily unavailable "
+                       "(provider quota or rate limit). Please try again shortly.",
+            ) from exc
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail="The verification service failed to process this claim. "
+                   "Please try again shortly.",
+        ) from exc
 
-    verdict: str = raw.get("label", "UNCERTAIN")
+    verdict: str = str(raw.get("label", "UNCERTAIN")).upper()
+    if verdict not in ("SUPPORT", "REFUTE", "UNCERTAIN"):
+        verdict = "UNCERTAIN"
     reasoning: str = raw.get("explanation", "")
     evidence_dict: dict = raw.get("evidence") or {}
     past_claims: list = raw.get("past_claims", [])

@@ -42,6 +42,9 @@ urllib3
 fastapi
 uvicorn
 python-multipart
+filetype               # magic-byte image MIME validation (src/api.py)
+email-validator        # pydantic EmailStr validation (src/api.py)
+httpx                  # explicit timeouts for the Groq fallback client
 
 # Database (PostgreSQL + ORM)
 sqlalchemy

@@ -15,13 +15,18 @@ Railway/Render may emit postgres:// URLs — these are normalised to postgresql:
 """
 
 import os
-from datetime import datetime
+from datetime import datetime, timezone
 
 from sqlalchemy import (
     Boolean, Column, DateTime, Float, ForeignKey,
     Integer, String, Text, create_engine,
 )
 from sqlalchemy.orm import DeclarativeBase, relationship, sessionmaker, Session
+
+
+def _utcnow() -> datetime:
+    """Naive UTC timestamp for the DateTime columns (utcnow is deprecated)."""
+    return datetime.now(timezone.utc).replace(tzinfo=None)
 
 # ── Engine configuration ──────────────────────────────────────────────────────
 DATABASE_URL: str = os.getenv("DATABASE_URL", "sqlite:///./truthmesh.db")
@@ -35,19 +40,6 @@ if DATABASE_URL.startswith("postgres://"):
 # is IPv4-only and is the correct endpoint for PaaS deployments.
 if "supabase.co" in DATABASE_URL and ":5432" in DATABASE_URL:
     DATABASE_URL = DATABASE_URL.replace(":5432", ":6543")
-
-# ── TEMPORARY DIAGNOSTIC (remove after Render verification) ──────────────────
-try:
-    from urllib.parse import urlparse as _urlparse
-    _p = _urlparse(DATABASE_URL)
-    print(
-        f"[DB DIAG] scheme={_p.scheme!r} host={_p.hostname!r} "
-        f"port={_p.port!r} user={_p.username!r} db={_p.path.lstrip('/')!r}",
-        flush=True,
-    )
-except Exception as _e:
-    print(f"[DB DIAG] parse error: {_e}", flush=True)
-# ── END TEMPORARY DIAGNOSTIC ──────────────────────────────────────────────────
 
 _connect_args = {"check_same_thread": False} if "sqlite" in DATABASE_URL else {}
 
@@ -69,7 +61,7 @@ class User(Base):
     username = Column(String(64), unique=True, index=True, nullable=False)
     email = Column(String(255), unique=True, index=True, nullable=False)
     hashed_password = Column(String(255), nullable=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     claims = relationship("ClaimRecord", back_populates="user", cascade="all, delete-orphan")
 
@@ -85,7 +77,7 @@ class ClaimRecord(Base):
     reasoning = Column(Text, nullable=False)
     image_analyzed = Column(Boolean, default=False)
     past_context_used = Column(Boolean, default=False)
-    created_at = Column(DateTime, default=datetime.utcnow)
+    created_at = Column(DateTime, default=_utcnow)
 
     user = relationship("User", back_populates="claims")
     citations = relationship(

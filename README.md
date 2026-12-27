@@ -319,7 +319,6 @@ Output directory: `dist`
 - **Render cold starts** — The free Render tier spins down after inactivity. First requests after idle may take 30–60 s to respond. The frontend shows a "taking longer than expected" notice after 30 s.
 - **Render egress** — Render free instances have limited outbound bandwidth; prolonged scraping-heavy sessions may hit rate limits.
 - **SQLite in dev** — The default `DATABASE_URL` writes to `truthmesh.db` (local SQLite). This is fine for development but must be replaced with a PostgreSQL URL before production deployment.
-- **Diagnostic log line** — `database.py` emits a `[DB DIAG]` startup log line. This is intentional for Render log verification and can be removed once connection stability is confirmed.
 
 ---
 
