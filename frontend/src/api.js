@@ -34,11 +34,17 @@ export function normaliseVerdict(raw) {
 }
 
 // ─── credibility_score string → reliability_score float ───────────────────────
-const CREDIBILITY_MAP = { high: 0.9, medium: 0.6, low: 0.25, unknown: 0.4 };
+const CREDIBILITY_MAP = {
+  high: 0.9, 'very high': 0.95, very_high: 0.95, 'high credibility': 0.9,
+  medium: 0.6, mostly: 0.75, 'mostly factual': 0.75, mostly_factual: 0.75,
+  'medium credibility': 0.6, mixed: 0.45, 'mixed credibility': 0.45,
+  low: 0.25, 'low credibility': 0.25, verylow: 0.1, 'very low': 0.1, very_low: 0.1,
+  unknown: 0.4,
+};
 
 function credibilityToFloat(raw) {
   if (typeof raw === 'number') return raw;
-  return CREDIBILITY_MAP[(raw || '').toLowerCase()] ?? 0.4;
+  return CREDIBILITY_MAP[String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ')] ?? 0.4;
 }
 
 // ─── Normalise a raw API/mock response → internal model ───────────────────────

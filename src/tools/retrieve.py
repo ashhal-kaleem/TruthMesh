@@ -20,19 +20,104 @@ load_dotenv()
 # the URL as "probably legitimate" (avoids 30-second stalls per query).
 _WHOIS_TIMEOUT_S = 3
 
-SERPER_API_KEY = os.getenv("SERPER_API_KEY")
+# Seconds to wait for the Serper search API before giving up on a query.
+_SERPER_TIMEOUT_S = 15
 
 # Load media bias data
 _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(_TOOLS_DIR, "media_bias_data.json"), "r", encoding="utf-8") as file:
     MEDIA_DATA = json.load(file)
 
-MEDIA_BIAS_DICT = {entry.get("url"): entry for entry in MEDIA_DATA}
+
+def _normalise_domain(value: str) -> str:
+    """Normalise a URL or bare domain to a comparable host name.
+
+    The bias dataset stores values like "www.bbc.com/news" while lookups
+    arrive as "bbc.com", so both sides must go through this before they
+    can ever match.
+    """
+    host = (value or "").strip().lower()
+    host = host.removeprefix("https://").removeprefix("http://")
+    host = host.split("/")[0].split(":")[0]
+    if host.startswith("www."):
+        host = host[4:]
+    return host
+
+
+MEDIA_BIAS_DICT = {}
+for _entry in MEDIA_DATA:
+    _domain = _normalise_domain(_entry.get("url") or "")
+    if _domain and _domain not in MEDIA_BIAS_DICT:
+        MEDIA_BIAS_DICT[_domain] = _entry
+
+
+def media_entry_for_url(url: str):
+    """Return the media-bias entry for a URL, or None.
+
+    Tries the exact host first, then parent domains, so
+    "news.bbc.com" and "pubmed.ncbi.nlm.nih.gov" still resolve.
+    """
+    host = _normalise_domain(url)
+    while host and "." in host:
+        entry = MEDIA_BIAS_DICT.get(host)
+        if entry is not None:
+            return entry
+        host = host.split(".", 1)[1]
+    return None
+
+
+# Dataset publication-date caps exist only to keep benchmark evaluation
+# honest (no evidence published after the dataset was built). Production
+# fact-checking uses "live": no date cap, current web evidence.
 DATASET_DATE_LIMITS = {
+    "live": None,
     "feverous": "10/12/2021",
     "hover": "11/16/2020",
     "scifact": "10/3/2020"
 }
+
+# The dataset's own credibility wording, mapped onto the single
+# High/Medium/Low/Unknown vocabulary the API and frontend understand.
+_CREDIBILITY_LABELS = {
+    "high credibility": "High",
+    "medium credibility": "Medium",
+    "mixed credibility": "Medium",
+    "low credibility": "Low",
+}
+_FACTUAL_LABELS = {
+    "very high": "High",
+    "very_high": "High",
+    "high": "High",
+    "mostly": "Medium",
+    "mostly factual": "Medium",
+    "mostly_factual": "Medium",
+    "mixed": "Medium",
+    "low": "Low",
+    "verylow": "Low",
+    "very low": "Low",
+    "very_low": "Low",
+}
+
+
+def credibility_label(entry) -> str:
+    """Map a media-bias entry to High/Medium/Low/Unknown."""
+    if not entry:
+        return "Unknown"
+    credibility = " ".join((entry.get("credibility") or "").lower().split())
+    if credibility in _CREDIBILITY_LABELS:
+        return _CREDIBILITY_LABELS[credibility]
+    factual = (entry.get("factual") or "").strip().lower()
+    return _FACTUAL_LABELS.get(factual, "Unknown")
+
+
+def bias_label(entry) -> str:
+    """Human-readable bias label for a media-bias entry."""
+    if not entry:
+        return "Unknown"
+    bias = (entry.get("bias") or "").strip()
+    if not bias or bias.lower() == "no media bias rating":
+        return "Unknown"
+    return bias.replace("-", " ").title().replace(" ", "-")
 
 # Stop-words to skip when building keyword sets
 _STOP_WORDS = {
@@ -64,16 +149,25 @@ class SearchEngineRetriever:
         return resp_content
 
     def _query_search_server(self, query_term):
-        payload = json.dumps({
-            "q": query_term,
-            "num": 10,
-            "tbs": f"cdr:1,cd_min:,cd_max:{DATASET_DATE_LIMITS[self.dataset]}"
-        })
+        body = {"q": query_term, "num": 10}
+        date_limit = DATASET_DATE_LIMITS.get(self.dataset)
+        if date_limit:
+            body["tbs"] = f"cdr:1,cd_min:,cd_max:{date_limit}"
+        payload = json.dumps(body)
         headers = {
-            'X-API-KEY': SERPER_API_KEY,
+            'X-API-KEY': os.getenv("SERPER_API_KEY"),
             'Content-Type': 'application/json'
         }
-        response = requests.post(self.server_address, headers=headers, data=payload)
+        try:
+            response = requests.post(
+                self.server_address,
+                headers=headers,
+                data=payload,
+                timeout=_SERPER_TIMEOUT_S,
+            )
+        except requests.RequestException as exc:
+            logging.error('Search server request failed: %s', exc)
+            return []
         if response.status_code == 200:
             try:
                 res = response.json()
@@ -95,10 +189,16 @@ class SearchEngineRetriever:
         if domain.startswith('www.'):
             domain = domain[4:]
 
-        entry = MEDIA_BIAS_DICT.get(domain)
+        entry = media_entry_for_url(domain)
         if entry:
-            valid_factuality = {"very high", "high", "mostly factual"}
-            valid_bias = {"least biased", "left-center", "right-center", "pro-science"}
+            valid_factuality = {
+                "very high", "very_high", "high",
+                "mostly", "mostly factual", "mostly_factual",
+            }
+            valid_bias = {
+                "least biased", "center", "left-center",
+                "right-center", "pro-science",
+            }
             if (entry.get("factual", "").lower() in valid_factuality and
                     entry.get("bias", "").lower() in valid_bias):
                 return True
@@ -210,17 +310,13 @@ class SearchEngineRetriever:
                         search_query, sentences
                     )
                     if relevant:
-                        parsed_domain = urllib.parse.urlparse(url).netloc.lower()
-                        if parsed_domain.startswith('www.'):
-                            parsed_domain = parsed_domain[4:]
-                        entry = MEDIA_BIAS_DICT.get(parsed_domain)
-                        
+                        entry = media_entry_for_url(url)
                         retrieved_doc = json.dumps({
                             "url": url,
                             "title": title,
                             "excerpt": relevant,
-                            "credibility_score": entry.get("factual", "Unknown") if entry else "Unknown",
-                            "bias_label": entry.get("bias", "Unknown") if entry else "Unknown"
+                            "credibility_score": credibility_label(entry),
+                            "bias_label": bias_label(entry)
                         })
                 if retrieved_doc:
                     break
@@ -228,17 +324,14 @@ class SearchEngineRetriever:
             if not retrieved_doc and link_chosen != -1:
                 r = search_server_resp[link_chosen]
                 fallback_url = r.get('link', '')
-                parsed_domain = urllib.parse.urlparse(fallback_url).netloc.lower()
-                if parsed_domain.startswith('www.'):
-                    parsed_domain = parsed_domain[4:]
-                entry = MEDIA_BIAS_DICT.get(parsed_domain)
+                entry = media_entry_for_url(fallback_url)
 
                 retrieved_doc = json.dumps({
                     "url": fallback_url,
                     "title": r.get('title', ''),
                     "excerpt": r.get('snippet', ' '),
-                    "credibility_score": entry.get("factual", "Unknown") if entry else "Unknown",
-                    "bias_label": entry.get("bias", "Unknown") if entry else "Unknown"
+                    "credibility_score": credibility_label(entry),
+                    "bias_label": bias_label(entry)
                 })
 
         return retrieved_doc
@@ -306,8 +399,8 @@ def search_retrieve_news(query: str, dataset: str):
 
     Args:
         query:   The search query string.
-        dataset: Dataset name used to apply publication date limits
-                 (feverous | hover | scifact).
+        dataset: "live" for production (no date limit), or a benchmark
+                 name (feverous | hover | scifact) to cap evidence dates.
 
     Returns:
         A string with the article title, snippet, and relevant extracted

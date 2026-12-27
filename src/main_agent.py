@@ -198,8 +198,9 @@ class TruthMesh:
         Initialise TruthMesh.
 
         Args:
-            dataset:     Controls article date limits in retrieval
-                         (feverous | hover | scifact).
+            dataset:     "live" for production (no date limit), or a
+                         benchmark name (feverous | hover | scifact) to
+                         cap evidence publication dates.
             model_name:  Gemini model string (default: gemini-3.6-flash).
             temperature: Sampling temperature (default: 0.2).
         """

@@ -108,7 +108,8 @@ def get_agent() -> TruthMesh:
         with _agent_lock:
             if _agent is None:
                 try:
-                    _agent = TruthMesh(dataset="feverous")
+                    # Production checks live claims: no benchmark date cap on evidence.
+                    _agent = TruthMesh(dataset="live")
                 except Exception as exc:
                     log.exception("TruthMesh agent initialisation failed")
                     raise HTTPException(
@@ -185,10 +186,25 @@ class ClaimHistoryItem(BaseModel):
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 
+# Single credibility vocabulary (High/Medium/Low/Unknown) plus the raw
+# media-bias dataset wording, so older stored records still score sanely.
 _CREDIBILITY_SCORE_MAP = {
     "high": 1.0,
+    "very high": 1.0,
+    "very_high": 1.0,
+    "high credibility": 1.0,
     "medium": 0.6,
+    "mostly": 0.75,
+    "mostly factual": 0.75,
+    "mostly_factual": 0.75,
+    "medium credibility": 0.6,
+    "mixed": 0.45,
+    "mixed credibility": 0.45,
     "low": 0.2,
+    "low credibility": 0.2,
+    "verylow": 0.1,
+    "very low": 0.1,
+    "very_low": 0.1,
     "unknown": 0.4,
 }
 
