@@ -42,7 +42,7 @@ Evidence is retrieved via **Serper** (Google Search JSON API) + BeautifulSoup.  
 | **Credibility scoring** | Each source is labelled High / Medium / Low and given a bias label |
 | **JWT authentication** | Register / login; all claims for authenticated users are persisted |
 | **Persistent history** | Paginated `/me/history` — browse past verifications with full citations |
-| **RAG context** | pgvector similarity search surfaces related past claims before each new verification |
+| **RAG context** | pgvector similarity search surfaces the same user's related past claims (cosine ≥ `RAG_MIN_SIMILARITY`, default 0.75) before each new verification; anonymous claims are not stored in RAG |
 | **Groq fallback** | Text-only calls fall back to Groq automatically on Gemini quota errors |
 | **Settings / API health** | Live ping to backend with latency display; configurable via env vars |
 | **Responsive UI** | Mobile-first sidebar layout with dark-capable CSS variable design system |

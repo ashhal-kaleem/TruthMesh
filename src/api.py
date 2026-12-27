@@ -18,6 +18,8 @@ import base64
 import logging
 import os
 import threading
+import time
+from collections import defaultdict, deque
 import filetype
 from contextlib import asynccontextmanager
 from typing import List, Optional
@@ -32,7 +34,7 @@ from dotenv import load_dotenv
 load_dotenv()
 # ─────────────────────────────────────────────────────────────────────────────
 
-from fastapi import Depends, FastAPI, Form, HTTPException, Query, UploadFile, File, status
+from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request, UploadFile, File, status
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, EmailStr, Field, field_validator
 from sqlalchemy.exc import IntegrityError
@@ -89,6 +91,56 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+# ── Rate limiting (Step 4B) ───────────────────────────────────────────────────
+# In-memory sliding windows, no extra dependency. This suits the single
+# free Render instance: counters reset on restart and are not shared
+# across instances. Limits are env-tunable; tests raise them via conftest.
+
+_rate_lock = threading.Lock()
+_rate_hits: dict = defaultdict(deque)
+
+
+def _rate_limit(name: str, default: int) -> int:
+    try:
+        return int(os.getenv(name, str(default)))
+    except ValueError:
+        return default
+
+
+def _client_ip(request: Request) -> str:
+    # Behind Render's proxy the socket peer is the proxy, so the real
+    # client is the first X-Forwarded-For entry — but that header is
+    # spoofable when not behind a trusted proxy, hence the opt-in flag
+    # (set in render.yaml, unset locally).
+    if os.getenv("TRUST_PROXY_HEADERS", "").lower() in ("1", "true", "yes"):
+        forwarded = request.headers.get("x-forwarded-for", "")
+        if forwarded.strip():
+            return forwarded.split(",")[0].strip()
+    return request.client.host if request.client else "unknown"
+
+
+def _enforce_rate_limit(key: str, limit: int, window_seconds: int) -> None:
+    now = time.monotonic()
+    with _rate_lock:
+        hits = _rate_hits[key]
+        while hits and hits[0] <= now - window_seconds:
+            hits.popleft()
+        if len(hits) >= limit:
+            retry_after = max(1, int(hits[0] + window_seconds - now) + 1)
+            raise HTTPException(
+                status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+                detail="Too many requests. Please try again later.",
+                headers={"Retry-After": str(retry_after)},
+            )
+        hits.append(now)
+
+
+def _reset_rate_limits() -> None:
+    """Test helper: clear all sliding windows."""
+    with _rate_lock:
+        _rate_hits.clear()
 
 # ── Agent (built lazily on first /check_claim) ────────────────────────────────
 # Building it at import time meant a missing GOOGLE_API_KEY or an unreachable
@@ -284,8 +336,12 @@ def _save_claim_to_db(
 # ── Auth endpoints ─────────────────────────────────────────────────────────────
 
 @app.post("/auth/register", response_model=TokenResponse, status_code=status.HTTP_201_CREATED)
-def register(req: RegisterRequest, db: Session = Depends(get_db)):
+def register(req: RegisterRequest, request: Request, db: Session = Depends(get_db)):
     """Register a new user account and return a JWT."""
+    _enforce_rate_limit(
+        f"auth:{_client_ip(request)}",
+        _rate_limit("RATE_LIMIT_AUTH_PER_15MIN", 10), 15 * 60,
+    )
     if db.query(User).filter(User.username == req.username).first():
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
@@ -318,8 +374,12 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
 
 
 @app.post("/auth/login", response_model=TokenResponse)
-def login(req: LoginRequest, db: Session = Depends(get_db)):
+def login(req: LoginRequest, request: Request, db: Session = Depends(get_db)):
     """Authenticate and return a JWT."""
+    _enforce_rate_limit(
+        f"auth:{_client_ip(request)}",
+        _rate_limit("RATE_LIMIT_AUTH_PER_15MIN", 10), 15 * 60,
+    )
     user = db.query(User).filter(User.username == req.username).first()
     if not user or not verify_password(req.password, user.hashed_password):
         raise HTTPException(
@@ -435,6 +495,7 @@ _ALLOWED_IMAGE_MIMES = {"image/jpeg", "image/png", "image/webp", "image/gif"}
 
 @app.post("/check_claim", response_model=FactCheckResponse)
 def check_claim(
+    request: Request,
     claim: str = Form(...),
     image: Optional[UploadFile] = File(None),
     db: Session = Depends(get_db),
@@ -446,6 +507,19 @@ def check_claim(
     Authentication is **optional** — anonymous requests are stored without
     a user_id and are not accessible via /me/history.
     """
+    # Quota guard first: a rate-limited request never reaches the
+    # Gemini/Serper pipeline.
+    if current_user:
+        _enforce_rate_limit(
+            f"claim:user:{current_user['sub']}",
+            _rate_limit("RATE_LIMIT_USER_PER_HOUR", 20), 3600,
+        )
+    else:
+        _enforce_rate_limit(
+            f"claim:ip:{_client_ip(request)}",
+            _rate_limit("RATE_LIMIT_ANON_PER_HOUR", 5), 3600,
+        )
+
     claim = claim.strip()
     if not claim:
         raise HTTPException(
@@ -492,7 +566,8 @@ def check_claim(
     # ── Run the 2-call pipeline ───────────────────────────────────────────────
     try:
         raw: dict = get_agent().process_claim(
-            claim=claim, image=image_base64, verbose=False
+            claim=claim, image=image_base64, verbose=False,
+            user_id=int(current_user["sub"]) if current_user else None,
         )
     except HTTPException:
         raise

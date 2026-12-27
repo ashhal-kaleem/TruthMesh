@@ -433,6 +433,7 @@ class TruthMesh:
         image:           str  = None,
         recursion_limit: int  = 50,
         verbose:         bool = False,
+        user_id:         int  = None,
     ) -> dict:
         """
         Run the full fact-checking pipeline on a single claim.
@@ -440,9 +441,14 @@ class TruthMesh:
         Returns dict with keys:
             claim, label, explanation, plan, evidence, past_claims, image_analyzed
         """
+        # Past-claim context is private: only a logged-in user gets their
+        # own earlier claims back; anonymous requests get none.
         past_claims = []
         try:
-            docs = self.vector_store.similarity_search(claim, k=2)
+            docs = (
+                self.vector_store.similarity_search(claim, k=2, user_id=user_id)
+                if user_id is not None else []
+            )
             for doc in docs:
                 past_claims.append({
                     "claim":       doc.page_content,
@@ -493,11 +499,16 @@ class TruthMesh:
         label       = final.get("verdict", {}).get("result", {}).get("label",       "unknown")
         explanation = final.get("verdict", {}).get("result", {}).get("explanation", "")
 
-        # Write result back to RAG so future similar claims get context
-        if label != "unknown":
+        # Write result back to RAG so this user's future similar claims
+        # get context. Anonymous claims are never stored in RAG.
+        if label != "unknown" and user_id is not None:
             doc = Document(
                 page_content=claim,
-                metadata={"verdict": label, "explanation": explanation},
+                metadata={
+                    "verdict": label,
+                    "explanation": explanation,
+                    "user_id": user_id,
+                },
             )
             try:
                 self.vector_store.add_documents([doc])

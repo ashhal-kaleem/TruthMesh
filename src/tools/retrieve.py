@@ -1,12 +1,14 @@
 from abc import ABC, abstractmethod
 from typing import Any, Dict, List
+import ipaddress
 import logging
 import json
 import re
+import socket
 import unicodedata
 import requests
 from bs4 import BeautifulSoup
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 from langchain_core.tools import tool
 from dotenv import load_dotenv
 import os
@@ -135,6 +137,86 @@ _SCRAPE_HEADERS = {
     )
 }
 _SCRAPE_TIMEOUT = 8  # seconds per HTTP request
+_SCRAPE_MAX_BYTES = 2 * 1024 * 1024  # streamed response cap
+_SCRAPE_MAX_REDIRECTS = 3
+
+
+def _is_public_url(url: str) -> bool:
+    """SSRF guard: http/https only, and every resolved address public.
+
+    Evidence URLs come from search results, but a crafted result must not
+    make the server fetch loopback/private/link-local targets (cloud
+    metadata, LAN services). DNS rebinding between this check and the
+    request remains a residual risk, accepted for this deployment.
+    """
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, None)
+    except (socket.gaierror, UnicodeError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return True
+
+
+def _fetch_public_page(url: str):
+    """GET *url* with SSRF checks on every redirect hop and a size cap.
+
+    Returns decoded HTML/text, or None when blocked/oversized/non-HTML.
+    """
+    current = url
+    for _ in range(_SCRAPE_MAX_REDIRECTS + 1):
+        if not _is_public_url(current):
+            logging.warning("Blocked non-public scrape URL: %s", current)
+            return None
+        resp = requests.get(
+            current, headers=_SCRAPE_HEADERS, timeout=_SCRAPE_TIMEOUT,
+            stream=True, allow_redirects=False,
+        )
+        try:
+            if resp.status_code in (301, 302, 303, 307, 308):
+                location = resp.headers.get("Location", "")
+                if not location:
+                    return None
+                current = urljoin(current, location)
+                continue
+            if resp.status_code != 200:
+                logging.warning(f"HTTP {resp.status_code} for {current}")
+                return None
+            content_type = resp.headers.get("Content-Type", "").lower()
+            if content_type and not (
+                "text/html" in content_type
+                or "application/xhtml" in content_type
+                or content_type.startswith("text/")
+            ):
+                logging.warning("Skipping non-HTML %s for %s", content_type, current)
+                return None
+            chunks, total = [], 0
+            for chunk in resp.iter_content(chunk_size=65536):
+                total += len(chunk)
+                if total > _SCRAPE_MAX_BYTES:
+                    logging.warning("Scrape response over cap for %s", current)
+                    return None
+                chunks.append(chunk)
+            return b"".join(chunks).decode(
+                resp.encoding or "utf-8", errors="ignore"
+            )
+        finally:
+            resp.close()
+    logging.warning("Too many redirects for %s", url)
+    return None
 
 
 class SearchEngineRetriever:
@@ -339,12 +421,11 @@ class SearchEngineRetriever:
     def get_details(self, url):
         """Extract content from webpage using requests + BeautifulSoup."""
         try:
-            resp = requests.get(url, headers=_SCRAPE_HEADERS, timeout=_SCRAPE_TIMEOUT)
-            if resp.status_code != 200:
-                logging.warning(f"HTTP {resp.status_code} for {url}")
+            html = _fetch_public_page(url)
+            if html is None:
                 return []
 
-            soup = BeautifulSoup(resp.text, "html.parser")
+            soup = BeautifulSoup(html, "html.parser")
             raw_para = ""
             for para in soup.find_all("p"):
                 text = para.get_text(separator=" ").strip()

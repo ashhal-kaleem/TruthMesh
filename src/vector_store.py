@@ -14,7 +14,13 @@ Production design principles:
 
 Both backends expose an identical interface:
   .add_documents(documents: List[Document]) -> None
-  .similarity_search(query: str, k: int)   -> List[Document]
+  .similarity_search(query, k, user_id)    -> List[Document]
+
+RAG privacy (Step 4A): documents carry metadata["user_id"] and search only
+ever returns the requesting user's own past claims, above a cosine
+similarity threshold (RAG_MIN_SIMILARITY, default 0.75). Anonymous
+requests (user_id=None) get no past context, and legacy rows without a
+user_id are excluded from search (not deleted).
 
 Production requirements (no extra pip packages beyond psycopg2-binary):
   - DATABASE_URL → PostgreSQL instance with pgvector extension enabled
@@ -26,7 +32,7 @@ Test requirements (VECTOR_BACKEND=fake — default):
 
 import logging
 import os
-from typing import List, Protocol, runtime_checkable
+from typing import List, Optional, Protocol, runtime_checkable
 
 from langchain_core.documents import Document
 
@@ -35,12 +41,22 @@ from langchain_core.documents import Document
 log = logging.getLogger(__name__)
 
 
+def _min_similarity() -> float:
+    """Cosine-similarity floor for past-claim context (env-tunable)."""
+    try:
+        return float(os.getenv("RAG_MIN_SIMILARITY", "0.75"))
+    except ValueError:
+        return 0.75
+
+
 # ── Interface ─────────────────────────────────────────────────────────────────
 
 @runtime_checkable
 class VectorStore(Protocol):
     def add_documents(self, documents: List[Document]) -> None: ...
-    def similarity_search(self, query: str, k: int = 2) -> List[Document]: ...
+    def similarity_search(
+        self, query: str, k: int = 2, user_id: Optional[int] = None
+    ) -> List[Document]: ...
 
 
 # ── Fake backend (dev / test) ─────────────────────────────────────────────────
@@ -61,8 +77,22 @@ class _FakeVectorStore:
     def add_documents(self, documents: List[Document]) -> None:
         self._store.add_documents(documents)
 
-    def similarity_search(self, query: str, k: int = 2) -> List[Document]:
-        return self._store.similarity_search(query, k=k)
+    def similarity_search(
+        self, query: str, k: int = 2, user_id: Optional[int] = None
+    ) -> List[Document]:
+        if user_id is None:
+            return []
+        threshold = _min_similarity()
+        # Over-fetch, then apply the same user + threshold rules as pgvector.
+        # FakeEmbeddings are random, so dev past context will normally be
+        # empty — that is the honest behaviour, not a bug.
+        scored = self._store.similarity_search_with_score(
+            query, k=max(k * 10, 20)
+        )
+        return [
+            doc for doc, score in scored
+            if doc.metadata.get("user_id") == user_id and score >= threshold
+        ][:k]
 
 
 # ── pgvector backend (production) ─────────────────────────────────────────────
@@ -190,27 +220,38 @@ class _PgVectorStore:
                     # psycopg v3 does not ship a Json wrapper; pass serialised
                     # JSON string with an explicit cast so the type is unambiguous.
                     meta = _json.dumps(doc.metadata or {})
-                    # Skip if identical content already stored
+                    # Skip if this user already stored identical content.
+                    # (The same claim from another user is a separate row.)
+                    owner = str((doc.metadata or {}).get("user_id", ""))
                     cur.execute(
                         """
                         INSERT INTO rag_documents (content, embedding, metadata)
                         SELECT %s, %s::vector, %s::jsonb
                         WHERE NOT EXISTS (
-                            SELECT 1 FROM rag_documents WHERE content = %s
+                            SELECT 1 FROM rag_documents
+                            WHERE content = %s
+                              AND metadata->>'user_id' = %s
                         )
                         """,
-                        (doc.page_content, vec_lit, meta, doc.page_content),
+                        (doc.page_content, vec_lit, meta,
+                         doc.page_content, owner),
                     )
             conn.commit()
         finally:
             conn.close()
 
-    def similarity_search(self, query: str, k: int = 2) -> List[Document]:
+    def similarity_search(
+        self, query: str, k: int = 2, user_id: Optional[int] = None
+    ) -> List[Document]:
         """
-        Embed *query* and return the *k* most similar stored documents
-        using pgvector cosine distance (<=>).
+        Embed *query* and return the requesting user's own past claims
+        whose cosine similarity clears RAG_MIN_SIMILARITY, most similar
+        first. Anonymous requests get nothing (and spend no embedding
+        quota). Legacy rows without metadata user_id never match.
         Makes one Google embedding API call.
         """
+        if user_id is None:
+            return []
         embedding = self._embed(query)
         vec_lit = self._vec_literal(embedding)
 
@@ -221,10 +262,12 @@ class _PgVectorStore:
                     """
                     SELECT content, metadata
                     FROM   rag_documents
+                    WHERE  metadata->>'user_id' = %s
+                      AND  1 - (embedding <=> %s::vector) >= %s
                     ORDER  BY embedding <=> %s::vector
                     LIMIT  %s
                     """,
-                    (vec_lit, k),
+                    (str(user_id), vec_lit, _min_similarity(), vec_lit, k),
                 )
                 rows = cur.fetchall()
         finally:

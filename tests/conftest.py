@@ -32,3 +32,9 @@ os.environ.setdefault("SERPER_API_KEY", "fake-serper-key-for-tests")
 os.environ.setdefault(
     "CORS_ORIGINS", "https://my-vercel-app.vercel.app,http://localhost:5173"
 )
+
+# Rate limits are tested explicitly in test_step4_security.py with small
+# env overrides; the rest of the suite must not trip them.
+os.environ.setdefault("RATE_LIMIT_ANON_PER_HOUR", "10000")
+os.environ.setdefault("RATE_LIMIT_USER_PER_HOUR", "10000")
+os.environ.setdefault("RATE_LIMIT_AUTH_PER_15MIN", "10000")
